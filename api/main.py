@@ -17,7 +17,7 @@ import logging
 
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # W2 pipeline — the underlying engine
 from src.pipeline.pipeline import ask_llm as _pipeline_ask_llm
@@ -35,7 +35,7 @@ log = logging.getLogger(__name__)
 # ─────────────────────────────────────────────────────────────────────────────
 class Question(BaseModel):
     """Public request shape — locked in ADR 0002."""
-    question: str
+    question: str = Field(..., min_length=1, max_length=2000)
 
 
 class Answer(BaseModel):
@@ -43,6 +43,7 @@ class Answer(BaseModel):
     content: str
     cost_usd: float
     retries: int
+    word_count: int = 0
 
 
 app = FastAPI(
@@ -65,6 +66,7 @@ async def ask_batched(q: Question) -> Answer:
         content=pipeline_ans.text,
         cost_usd=pipeline_ans.cost_usd,
         retries=pipeline_ans.retries,
+        word_count=len(pipeline_ans.text.split())
     )
 
 
