@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS answers (
     question  TEXT    NOT NULL,
     answer    TEXT    NOT NULL,
     cost_usd  REAL    NOT NULL,
+    model     TEXT,
+    schema_version TEXT NOT NULL DEFAULT 'v1',
     retries   INTEGER NOT NULL DEFAULT 0,
     ts        REAL    NOT NULL,
     FOREIGN KEY (run_id) REFERENCES runs(id)

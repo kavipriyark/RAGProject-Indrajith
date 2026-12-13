@@ -24,6 +24,7 @@ from src.pipeline.pipeline import ask_llm as _pipeline_ask_llm
 from src.pipeline.pipeline import Question as _PipelineQuestion
 
 from src.pipeline.settings import Settings
+from src.pipeline.cost import cost_from_usage
 
 settings = Settings()
 MODEL = settings.model
@@ -103,7 +104,7 @@ async def ask_llm(question: str, *, tries: int = 3) -> Answer:
                 content=args["content"],
                 confidence=args["confidence"],
                 sources=args["sources"],
-                cost_usd=0.0,
+                cost_usd=cost_from_usage(MODEL, resp.usage),
                 retries=attempt,
                 word_count=len(args["content"].split()),
                 schema_version="v1",
@@ -144,16 +145,24 @@ async def health():
 # /ask — streaming endpoint (the contracted one)
 # ─────────────────────────────────────────────────────────────────────────────
 async def stream_answer(question_text: str):
-    """Async generator yielding the answer word-by-word.
+    """Yield the answer as the model produces it (real end-to-end stream)."""
+    # No API key: fall back to word-by-word from the stand-in model
+    if settings.use_fake:
+        r = await _pipeline_ask_llm(_PipelineQuestion(text=question_text))
+        for word in r.text.split(" "):
+            yield word + " "
+            await asyncio.sleep(0.05)
+        return
 
-    The pipeline call is still non-streaming; Day 2 makes it a real stream.
-    """
-    pipeline_q = _PipelineQuestion(text=question_text)
-    pipeline_ans = await _pipeline_ask_llm(pipeline_q)
-    for word in pipeline_ans.text.split(" "):
-        yield word + " "
-        await asyncio.sleep(0.05)
-
+    stream = await client.chat.completions.create(
+        model=MODEL,
+        messages=[{"role": "user", "content": question_text}],
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    async for chunk in stream:
+        if chunk.choices and chunk.choices[0].delta.content:
+            yield chunk.choices[0].delta.content
 
 @app.post("/ask")
 async def ask(q: Question):
