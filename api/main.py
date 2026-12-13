@@ -1,8 +1,7 @@
-"""api/main.py — REFERENCE for Week 3 Lab Step 1.
+"""api/main.py — Capstone API.
 
-The completed version. Wraps the W2 async pipeline behind a stable HTTP
-contract (Question/Answer with field names question/content) while delegating
-to the W2 pipeline internally.
+W3: wraps the W2 async pipeline behind a stable HTTP contract (ADR 0002).
+W4: /ask_batched uses tool-calling to return confidence and sources (additive, schema v1).
 
 Run with:
     uvicorn api.main:app --reload --port 8000
@@ -13,6 +12,7 @@ Hit with curl:
          -d '{"question": "What is RAG?"}'
 """
 import asyncio
+import json
 import logging
 
 from fastapi import FastAPI
@@ -23,15 +23,20 @@ from pydantic import BaseModel, Field
 from src.pipeline.pipeline import ask_llm as _pipeline_ask_llm
 from src.pipeline.pipeline import Question as _PipelineQuestion
 
+from src.pipeline.settings import Settings
+
+settings = Settings()
+MODEL = settings.model
+if not settings.use_fake:
+    from src.pipeline.pipeline import _client as client
+
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)s  %(message)s")
 log = logging.getLogger(__name__)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Public W3 API models — locked in ADR 0002
-# These are intentionally separate from the W2 internal models (which use
-# `text` field names). The endpoint handlers translate between the two.
+# Public API models — locked in ADR 0002 (W4 changes are additive only)
 # ─────────────────────────────────────────────────────────────────────────────
 class Question(BaseModel):
     """Public request shape — locked in ADR 0002."""
@@ -44,30 +49,87 @@ class Answer(BaseModel):
     cost_usd: float
     retries: int
     word_count: int = 0
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    sources: list[str] = []
+    schema_version: str = "v1"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# W4 — tool-calling
+# ─────────────────────────────────────────────────────────────────────────────
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "answer_question",
+            "description": "Return a structured answer to the user's question.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string"},
+                    "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "sources": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["content", "confidence", "sources"],
+            },
+        },
+    }
+]
+
+
+async def ask_llm(question: str, *, tries: int = 3) -> Answer:
+    """Ask the model via a forced tool call; retry with 1s, 2s backoff."""
+    # No API key: use the pipeline's stand-in model
+    if settings.use_fake:
+        r = await _pipeline_ask_llm(_PipelineQuestion(text=question))
+        return Answer(
+            content=r.text,
+            cost_usd=r.cost_usd,
+            retries=r.retries,
+            word_count=len(r.text.split()),
+        )
+
+    for attempt in range(tries):
+        try:
+            resp = await client.chat.completions.create(
+                model=MODEL,
+                messages=[{"role": "user", "content": question}],
+                tools=TOOLS,
+                tool_choice={"type": "function", "function": {"name": "answer_question"}},
+            )
+            call = resp.choices[0].message.tool_calls[0]
+            args = json.loads(call.function.arguments)
+            return Answer(
+                content=args["content"],
+                confidence=args["confidence"],
+                sources=args["sources"],
+                cost_usd=0.0,
+                retries=attempt,
+                word_count=len(args["content"].split()),
+                schema_version="v1",
+            )
+        except Exception:
+            if attempt == tries - 1:
+                raise
+            await asyncio.sleep(2 ** attempt)
+    raise RuntimeError("unreachable")
 
 
 app = FastAPI(
     title="Capstone API",
-    description="Wraps the W2 async pipeline. Contract locked in ADR 0002 (W3); internals upgraded W4+.test",
+    description="Wraps the W2 async pipeline. Contract locked in ADR 0002 (W3); internals upgraded W4+.",
     version="1.0.0",
 )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# /ask_batched — non-streaming reference endpoint
+# /ask_batched — non-streaming endpoint
 # ─────────────────────────────────────────────────────────────────────────────
 @app.post("/ask_batched", response_model=Answer)
 async def ask_batched(q: Question) -> Answer:
     """Non-streaming. Returns the full Answer in a single JSON body."""
     log.info("ask_batched  question=%r", q.question[:80])
-    pipeline_q = _PipelineQuestion(text=q.question)
-    pipeline_ans = await _pipeline_ask_llm(pipeline_q)
-    return Answer(
-        content=pipeline_ans.text,
-        cost_usd=pipeline_ans.cost_usd,
-        retries=pipeline_ans.retries,
-        word_count=len(pipeline_ans.text.split())
-    )
+    return await ask_llm(q.question)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -84,9 +146,7 @@ async def health():
 async def stream_answer(question_text: str):
     """Async generator yielding the answer word-by-word.
 
-    W3 streams from FastAPI to the client; the pipeline call itself is still
-    non-streaming. In W4 the LLM call becomes a real stream end-to-end — this
-    generator's shape doesn't change, only what fills it.
+    The pipeline call is still non-streaming; Day 2 makes it a real stream.
     """
     pipeline_q = _PipelineQuestion(text=question_text)
     pipeline_ans = await _pipeline_ask_llm(pipeline_q)

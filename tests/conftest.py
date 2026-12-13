@@ -19,3 +19,13 @@ if str(ROOT) not in sys.path:
 
 os.environ["USE_FAKE"] = "false"
 os.environ.setdefault("OPENAI_API_KEY", "test-key-not-used-network-is-mocked")
+
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def force_fake_llm_in_api(monkeypatch):
+    """API tests mock _pipeline_ask_llm, so api.main.ask_llm must take the fake path."""
+    import api.main
+    monkeypatch.setattr(api.main.settings, "use_fake", True)
